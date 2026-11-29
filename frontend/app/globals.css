@@ -1,26 +1,34 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/* Design tokens. Tailwind turns each --color-* into classes like bg-board and text-ink. */
+@theme {
+  --color-field: #eef1ee;        /* page: pale grass-gray */
+  --color-paper: #ffffff;        /* inputs and panels */
+  --color-ink: #1d2823;          /* text */
+  --color-ink-soft: #55645c;     /* secondary text */
+  --color-line: #cfd7d1;         /* dividers and borders */
+  --color-board: #1e4d3b;        /* the scoreboard */
+  --color-board-deep: #173b2d;   /* scoreboard bar tracks */
+  --color-chalk: #f1efe4;        /* scoreboard lettering */
+  --color-stitch: #b3262e;       /* problems only */
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-sans: "Atkinson Hyperlegible", system-ui, sans-serif;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+@layer base {
+  body {
+    @apply bg-field font-sans text-ink antialiased;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-board);
+    outline-offset: 2px;
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+/* Respect people who ask their system for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
 }

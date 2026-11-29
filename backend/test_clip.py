@@ -1,29 +1,4 @@
-"""
-test_clip.py -- full-clip test for your trained baseball detector.
 
-What it does:
-  1. Runs your trained model on EVERY frame of a clip at a very low confidence
-     threshold, keeping every box it finds (real ball AND false alarms).
-  2. Looks for smooth arcs (a thrown ball's path) that many detections agree on,
-     using RANSAC. It reports up to 3 separate tracks (e.g. the ball AND a hand). Detections that don't fit the arc are treated as
-     false alarms. Stationary things (logos, gloves) are not allowed to count
-     as an arc, because a ball in flight has to actually travel.
-  3. Saves an annotated video, CSVs, a plot, and prints a summary.
-
-Usage (Colab or local):
-  python test_clip.py pitch.mp4 --weights path/to/best.pt
-  python test_clip.py pitch.mp4 --weights best.pt --conf 0.03 --tol 20
-
-IMPORTANT: use a clip that was NOT in your training data. Testing on a clip the
-model trained on makes the results look better than they really are.
-
-Outputs (in --out-dir, default "clip_test"):
-  annotated.mp4       all detections (gray = rejected, green = on the arc),
-                      the fitted arc in yellow, confidence next to each box
-  raw_detections.csv  every box the model produced
-  arc_detections.csv  the detections kept on the arc (one per frame), with fit
-  arc_plot.png        x/y positions and the fitted arc (needs matplotlib)
-"""
 import argparse
 import csv
 from collections import defaultdict
@@ -34,15 +9,12 @@ import numpy as np
 
 
 def to_np(t):
-    """Ultralytics gives torch tensors; accept plain arrays too."""
     return t.cpu().numpy() if hasattr(t, "cpu") else np.asarray(t)
 
 
-# ---------------------------------------------------------------------------
-# Step 1: run the detector on every frame
-# ---------------------------------------------------------------------------
-def run_detection(model, video, conf, imgsz, device):
-    """Returns (dets, n_frames). dets rows: frame, x, y, w, h, conf (pixels)."""
+
+def run_detection(model, video, conf, imgsz, device, on_frame=None):
+
     kwargs = dict(source=video, stream=True, conf=conf, imgsz=imgsz, verbose=False)
     if device is not None:
         kwargs["device"] = device
@@ -50,6 +22,8 @@ def run_detection(model, video, conf, imgsz, device):
     rows, n_frames = [], 0
     for i, r in enumerate(model.predict(**kwargs)):
         n_frames = i + 1
+        if on_frame is not None:
+            on_frame(n_frames)
         if r.boxes is None or len(r.boxes) == 0:
             continue
         xywh, cs = to_np(r.boxes.xywh), to_np(r.boxes.conf)
@@ -58,35 +32,19 @@ def run_detection(model, video, conf, imgsz, device):
     return np.array(rows, dtype=float).reshape(-1, 6), n_frames
 
 
-# ---------------------------------------------------------------------------
-# Step 2: find the one arc that most detections agree on (RANSAC)
-# ---------------------------------------------------------------------------
+
 def travel(xs, ys):
-    """How far apart the points are (diagonal of their bounding box), in pixels."""
     return float(np.hypot(xs.max() - xs.min(), ys.max() - ys.min()))
 
 
 def find_arc(dets, fps, tol=15.0, min_travel=60.0, min_frames=8,
              x_deg=1, iters=4000, seed=0):
-    """
-    Model of a thrown ball in the image:
-        x(t) = polynomial of degree x_deg (1 = straight line sideways)
-        y(t) = quadratic (gravity makes a parabola)
 
-    RANSAC idea: repeat thousands of times -- pick 3 random detections, fit a
-    curve through them, count how many OTHER detections lie within `tol` pixels
-    of that curve (counting each frame once). Keep the curve with the most
-    frames supporting it. Real ball hits all lie on one curve; false alarms
-    are scattered, so they can't agree on one.
-
-    A curve only counts if its supporters move at least `min_travel` pixels.
-    Otherwise a logo that fires on every frame would "win".
-    """
     if len(dets) < 3:
         return None
     rng = np.random.default_rng(seed)
     frame, x, y = dets[:, 0], dets[:, 1], dets[:, 2]
-    tt = frame / fps - (frame.min() / fps)       # seconds, starting at 0
+    tt = frame / fps - (frame.min() / fps)    
     N = len(dets)
 
     best_mask, best_count = None, 0
@@ -94,22 +52,21 @@ def find_arc(dets, fps, tol=15.0, min_travel=60.0, min_frames=8,
         idx = rng.choice(N, 3, replace=False)
         f = frame[idx]
         if len(np.unique(f)) < 3 or f.max() - f.min() < 3:
-            continue                              # need 3 different, spread-out frames
+            continue                            
         px = np.polyfit(tt[idx], x[idx], x_deg)
         py = np.polyfit(tt[idx], y[idx], 2)
         res = np.hypot(np.polyval(px, tt) - x, np.polyval(py, tt) - y)
         mask = res < tol
-        count = len(np.unique(frame[mask]))       # frames supported, not boxes
+        count = len(np.unique(frame[mask]))       
         if count <= best_count:
             continue
         if travel(x[mask], y[mask]) < min_travel:
-            continue                              # stationary -> not a trajectory
+            continue                             
         best_mask, best_count = mask, count
 
     if best_mask is None or best_count < min_frames:
         return None
 
-    # Refine: refit on all supporters (least squares), then re-check who fits.
     mask = best_mask
     for _ in range(3):
         px = np.polyfit(tt[mask], x[mask], x_deg)
@@ -123,7 +80,6 @@ def find_arc(dets, fps, tol=15.0, min_travel=60.0, min_frames=8,
     py = np.polyfit(tt[mask], y[mask], 2)
     res = np.hypot(np.polyval(px, tt) - x, np.polyval(py, tt) - y)
 
-    # Keep ONE detection per frame: the one closest to the curve.
     chosen = {}
     for i in np.where(mask)[0]:
         f = int(frame[i])
@@ -137,19 +93,12 @@ def find_arc(dets, fps, tol=15.0, min_travel=60.0, min_frames=8,
 
 
 def arc_point(arc, f):
-    """Fitted (x, y) of the arc at frame f."""
     t = f / arc["fps"] - arc["t_offset"]
     return float(np.polyval(arc["px"], t)), float(np.polyval(arc["py"], t))
 
 
 def drop_static(dets, radius=6.0, min_frames=10):
-    """
-    Marks detections that sit in (almost) the same spot in many different frames
-    -- a logo, a banner, a glove on a still player. A ball in flight moves, so it
-    never stays within `radius` px for `min_frames` frames. Returns a boolean
-    mask of detections to KEEP.
-    (If you film at a very high frame rate, raise --static-frames.)
-    """
+
     n = len(dets)
     keep = np.ones(n, dtype=bool)
     if n == 0:
@@ -163,31 +112,20 @@ def drop_static(dets, radius=6.0, min_frames=10):
 
 
 def arc_stats(arc, dets, fps):
-    """Adds size/density/speed numbers to an arc."""
     sel = arc["sel"]
     n = len(sel)
     span = arc["last"] - arc["first"] + 1
     dist = float(np.hypot(dets[sel[-1], 1] - dets[sel[0], 1], dets[sel[-1], 2] - dets[sel[0], 2]))
     frames_elapsed = max(arc["last"] - arc["first"], 1)
     arc.update(n=n, span=span, coverage=n / span,
-               quality=n * n / span,                 # rewards BOTH many frames and a dense track
-               travel=dist, speed_pf=dist / frames_elapsed)   # pixels per frame
+               quality=n * n / span,               
+               travel=dist, speed_pf=dist / frames_elapsed)  
     return arc
 
 
 def locate_arcs(dets, fps, static_radius=6.0, static_frames=10, chance_trials=5,
                 max_arcs=3, min_speed=0.0, **arc_kwargs):
-    """
-    1. Drop stationary detections (logos etc.).
-    2. Find the best arc, remove its detections, repeat -> up to `max_arcs` tracks.
-       (A clip can hold a ball AND other smooth movers, like a hand or glove.)
-    3. Estimate the chance level: scramble the frame order of the same detections
-       and see how good an arc that produces. Quality = frames * density, so a
-       thin, spread-out chance arc scores low and a tight real track scores high.
-    4. An arc is CONVINCING if it has enough frames and its quality is at least
-       twice the chance quality.
-    Returns (arcs, info).
-    """
+
     keep = drop_static(dets, static_radius, static_frames)
     pool = np.where(keep)[0]
 
@@ -200,9 +138,9 @@ def locate_arcs(dets, fps, static_radius=6.0, static_frames=10, chance_trials=5,
             break
         arc["sel"] = pool[arc["sel"]]
         arc["members"] = pool[arc["members"]]
-        pool = np.setdiff1d(pool, arc["members"])     # these detections are now used up
+        pool = np.setdiff1d(pool, arc["members"])    
         arc_stats(arc, dets, fps)
-        if arc["speed_pf"] >= min_speed:              # optionally hide slow movers
+        if arc["speed_pf"] >= min_speed:        
             arcs.append(arc)
 
     kept = dets[keep]
@@ -223,9 +161,6 @@ def locate_arcs(dets, fps, static_radius=6.0, static_frames=10, chance_trials=5,
     return arcs, dict(n_static=int((~keep).sum()), chance_q=chance_q)
 
 
-# ---------------------------------------------------------------------------
-# Step 3: summary, files, overlay video
-# ---------------------------------------------------------------------------
 def summarize(dets, n_frames, arcs, info, min_frames):
     lines = []
     n_det = len(dets)
@@ -281,7 +216,7 @@ def save_csvs(out_dir, dets, arcs, fps):
                                 round(x, 1), round(y, 1), round(c, 3), round(fx, 1), round(fy, 1)])
 
 
-PALETTE = [(0, 255, 255), (255, 0, 255), (255, 255, 0)]        # BGR: yellow, magenta, cyan
+PALETTE = [(0, 255, 255), (255, 0, 255), (255, 255, 0)]       
 PLOT_COLORS = ["#d4a000", "#c000c0", "#0090c0"]
 COLOR_NAMES = ["yellow", "magenta", "cyan"]
 
@@ -295,39 +230,41 @@ def render_video(video, out_path, dets, arcs, fps):
     by_frame = defaultdict(list)
     for di, row in enumerate(dets):
         by_frame[int(row[0])].append(di)
-    owner = {}                                   # detection index -> arc number
+    owner = {}                                  
     curves = []
     for k, a in enumerate(arcs):
         for di in a["sel"]:
             owner[int(di)] = k
         curves.append({f: arc_point(a, f) for f in range(a["first"], a["last"] + 1)})
 
-    i = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        for di in by_frame.get(i, []):
-            _, x, y, _, _, c = dets[di]
-            k = owner.get(di)
-            color = PALETTE[k % len(PALETTE)] if k is not None else (170, 170, 170)
-            r = 11 if k is not None else 7
-            cv2.circle(frame, (int(x), int(y)), r, color, 2 if k is not None else 1)
-            cv2.putText(frame, f"{c:.2f}", (int(x) + r + 2, int(y) - r),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
-        for k, a in enumerate(arcs):
-            if i >= a["first"]:
-                upto = min(i, a["last"])
-                pts = np.array([curves[k][f] for f in range(a["first"], upto + 1)], dtype=np.int32)
-                if len(pts) >= 2:
-                    cv2.polylines(frame, [pts.reshape(-1, 1, 2)], False,
-                                  PALETTE[k % len(PALETTE)], 3 if a["convincing"] else 1)
-        cv2.putText(frame, f"frame {i}  boxes {len(by_frame.get(i, []))}", (10, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        writer.write(frame)
-        i += 1
-    cap.release()
-    writer.release()
+    try:
+        i = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            for di in by_frame.get(i, []):
+                _, x, y, _, _, c = dets[di]
+                k = owner.get(di)
+                color = PALETTE[k % len(PALETTE)] if k is not None else (170, 170, 170)
+                r = 11 if k is not None else 7
+                cv2.circle(frame, (int(x), int(y)), r, color, 2 if k is not None else 1)
+                cv2.putText(frame, f"{c:.2f}", (int(x) + r + 2, int(y) - r),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+            for k, a in enumerate(arcs):
+                if i >= a["first"]:
+                    upto = min(i, a["last"])
+                    pts = np.array([curves[k][f] for f in range(a["first"], upto + 1)], dtype=np.int32)
+                    if len(pts) >= 2:
+                        cv2.polylines(frame, [pts.reshape(-1, 1, 2)], False,
+                                      PALETTE[k % len(PALETTE)], 3 if a["convincing"] else 1)
+            cv2.putText(frame, f"frame {i}  boxes {len(by_frame.get(i, []))}", (10, 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            writer.write(frame)
+            i += 1
+    finally:
+        cap.release()
+        writer.release()
 
 
 def save_plot(out_path, dets, arcs, fps):
@@ -373,7 +310,6 @@ def save_plot(out_path, dets, arcs, fps):
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Full-clip test of a trained baseball detector.")
     ap.add_argument("video")
@@ -396,7 +332,7 @@ def main():
     ap.add_argument("--out-dir", default="clip_test")
     args = ap.parse_args()
 
-    from ultralytics import YOLO          # imported here so the helpers can be tested without it
+    from ultralytics import YOLO          
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
